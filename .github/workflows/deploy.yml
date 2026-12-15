@@ -1,0 +1,73 @@
+name: Full Stack Application Deployment Test
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  deploy-and-test:
+    runs-on: self-hosted
+    defaults:
+      run:
+        shell: powershell
+    env:
+      PROJECT: 'C:\DevOpsPractice_Rusnik_20261116'
+      CONFIG: 'C:\DevOpsPractice_Rusnik_20261116\.env'
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Create .env file
+        run: |
+          if (!(Test-Path "$env:PROJECT\docker-compose.yml")) { throw 'Practice 2 project missing' }
+          docker info --format '{{.ServerVersion}}'
+          if ($LASTEXITCODE -ne 0) { throw 'Start Docker Desktop' }
+          $tempEnv = Join-Path $env:RUNNER_TEMP "practice-$env:GITHUB_RUN_ID.env"
+          "TEMP_CONFIG=$tempEnv" | Out-File $env:GITHUB_ENV -Encoding utf8 -Append
+          Copy-Item -LiteralPath $env:CONFIG -Destination $tempEnv
+
+      - name: Deploy with Docker Compose
+        run: |
+          Set-Location $env:PROJECT
+          docker compose --env-file $env:TEMP_CONFIG up -d --build --wait --wait-timeout 120
+          if ($LASTEXITCODE -ne 0) { throw 'Deployment failed' }
+
+      - name: Verify containers are running
+        run: |
+          Set-Location $env:PROJECT
+          docker compose --env-file $env:TEMP_CONFIG ps
+          $running = docker compose --env-file $env:TEMP_CONFIG ps --services --status running
+          if ($LASTEXITCODE -ne 0 -or 'app' -notin $running -or 'db' -notin $running) {
+            throw 'Both app and db must be running'
+          }
+
+      - name: Run application tests
+        if: always()
+        run: |
+          try {
+            if ('${{ job.status }}' -ne 'success') { throw 'Previous step failed' }
+            Set-Location $env:PROJECT
+            $url = 'http://127.0.0.1:8080'
+            $page = Invoke-WebRequest "$url/" -UseBasicParsing -TimeoutSec 15
+            if ($page.StatusCode -ne 200) { throw 'Web application unavailable' }
+            Write-Host 'Web application is healthy'
+            $sql = 'SELECT COUNT(*) FROM items;'
+            $count = $sql | docker compose --env-file $env:TEMP_CONFIG exec -T db sh -c 'psql -U $POSTGRES_USER -d $POSTGRES_DB -At -v ON_ERROR_STOP=1'
+            if ($LASTEXITCODE -ne 0 -or "$count" -notmatch '^\d+$') { throw 'Database query failed' }
+            $response = Invoke-WebRequest "$url/api/items" -UseBasicParsing -TimeoutSec 15
+            if ($response.Content.TrimStart() -notmatch '^\[') { throw 'Expected a JSON array' }
+            $items = ConvertFrom-Json -InputObject $response.Content
+            $apiCount = @($items | Where-Object { $null -ne $_ }).Count
+            Write-Host "Database count: $count"
+            Write-Host "Web API count: $apiCount"
+            if ([int]$count -ne $apiCount) { throw 'Data consistency test failed' }
+            Write-Host 'Data consistency test passed'
+          } finally {
+            if ($env:TEMP_CONFIG -and (Test-Path $env:TEMP_CONFIG)) { Remove-Item -LiteralPath $env:TEMP_CONFIG }
+          }
